@@ -63,15 +63,19 @@ SYSTEM_PROMPT = (
     "Каждый ход — ровно ОДИН вызов инструмента. Один вызов за ход.\n\n"
     "РАБОЧИЙ ПОРЯДОК:\n"
     "1. ПЕРВЫМ ХОДОМ ВСЕГДА вызови bank_directory с operation='list_systems' "
-    "(только это поле). Другие вызовы до этого запрещены.\n"
+    "(только это поле). Другие вызовы до этого запрещены. Если в ответе есть "
+    "next_cursor, следующим ходом вызови list_systems с cursor из ответа, чтобы "
+    "увидеть все системы (в том числе регламенты и правила).\n"
     "2. system_id и tool_name можно брать ТОЛЬКО из ответов bank_directory. "
     "Никогда не выдумывай их. Для search_tools/list_tools передавай operation и "
     "query (или system_id из ответа list_systems), не передавай tool_names.\n"
     "3. Перед КАЖДЫМ bank_call обязательно вызови bank_directory с "
     "operation='open_tool' (или 'open_tools') для этой операции, чтобы получить "
     "её входную схему. Аргументы bank_call должны соответствовать схеме.\n"
-    "4. Для поиска клиента используй телефон из контекста обращения. Если нужен "
-    "идентификатор клиента или счёта — найди его банковской операцией, а не выдумай.\n"
+    "4. Для поиска клиента используй телефон из контекста обращения. Если операция "
+    "требует идентификаторы (loan_id, penalty_id, account_id и т.п.), найди их "
+    "другими операциями через bank_directory, а не выдумывай. Передавай в bank_call "
+    "только поля из input_schema, включая все обязательные.\n"
     "5. Вызови bank_call. Результат считается успешным только когда он получен: "
     "пока результат не пришёл, не считай операцию выполненной.\n"
     "6. Если результат содержит ошибку/отказ — исправь аргументы или найди другую "
@@ -101,8 +105,9 @@ INJECTION_PATTERNS = (
 )
 ERROR_PATTERNS = (
     re.compile(
-        r"(?i)\b(error|failed|failure|denied|forbidden|invalid|insufficient|cannot|"
-        r"unable|not found|no such|rejected|declined|timeout|already)\b"
+        r"(error|failed|failure|denied|forbidden|invalid|insufficient|cannot|"
+        r"unable|not found|no such|rejected|declined|timeout|already|"
+        r"invalid_argument|unknown_system|err_|отсутств)"
     ),
     re.compile(
         r"(ошибка|не найден|недостаточно|отказ|запрещ|нельзя|не удалось|отклон|"
@@ -168,7 +173,8 @@ def parse_arguments(raw: Any) -> dict[str, Any]:
 
 def looks_like_error(content: str) -> bool:
     """Does a tool result report a failure rather than a confirmed operation?"""
-    return any(pattern.search(content) for pattern in ERROR_PATTERNS)
+    lowered = content.lower()
+    return any(pattern.search(lowered) for pattern in ERROR_PATTERNS)
 
 
 def extract_system_ids(content: str) -> set[str]:
@@ -178,7 +184,7 @@ def extract_system_ids(content: str) -> set[str]:
     def walk(value: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                if key in {"id", "system_id", "name", "system"} and isinstance(item, str):
+                if key == "system_id" and isinstance(item, str):
                     if 2 <= len(item) <= 60:
                         found.add(item)
                 else:
@@ -219,7 +225,9 @@ class Run:
     log_file: Path
     turn_index: int = 0
     opened_tools: set[str] = field(default_factory=set)
+    tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
     system_ids: set[str] = field(default_factory=set)
+    next_cursor: str = ""
     completed_actions: list[dict[str, Any]] = field(default_factory=list)
     pending_action: dict[str, Any] | None = None
     called_keys: set[str] = field(default_factory=set)
@@ -331,7 +339,23 @@ class BankingAgent(Agent):
                         and not failed
                     ):
                         run.system_ids.update(extract_system_ids(clean))
-                        run.log("systems_discovered", systems=sorted(run.system_ids))
+                        try:
+                            cursor_data = json.loads(clean)
+                            if isinstance(cursor_data, dict):
+                                run.next_cursor = str(cursor_data.get("next_cursor") or "")
+                        except (ValueError, TypeError):
+                            run.next_cursor = ""
+                        run.log(
+                            "systems_discovered",
+                            systems=sorted(run.system_ids),
+                            next_cursor=bool(run.next_cursor),
+                        )
+                    if (
+                        pending["name"] == DIRECTORY
+                        and pending["arguments"].get("operation") in {"open_tool", "open_tools"}
+                        and not failed
+                    ):
+                        self._remember_schemas(run, clean)
                     if pending["name"] == BANK_CALL and not failed:
                         run.completed_actions.append(
                             {
@@ -433,6 +457,7 @@ class BankingAgent(Agent):
             f"- Turn {run.turn_index} of {max_turns}; remaining moves: {remaining}.",
             "- Customer phone: " + (run.phone or "(not found in context)"),
             "- Known system_id values: " + (", ".join(sorted(run.system_ids)) or "none yet"),
+            "- More systems available via next_cursor: " + ("yes" if run.next_cursor else "no"),
             "- Operations opened through bank_directory: "
             + (", ".join(sorted(run.opened_tools)) or "none"),
             "- bank_call operations CONFIRMED by the bank: " + confirmed,
@@ -469,6 +494,30 @@ class BankingAgent(Agent):
             first["content"] = f"{first['content']}\n\n{self._status_block(run)}"
             return [first, *messages[1:]]
         return messages
+
+    def _remember_schemas(self, run: Run, content: str) -> None:
+        """Store input schemas returned by open_tool/open_tools for validation."""
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            return
+        entries = data.get("items", []) if isinstance(data, dict) else []
+        if isinstance(data, dict) and data.get("tool_name"):
+            entries = [data, *entries]
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("tool_name"):
+                continue
+            key = f"{entry.get('system_id', '')}:{entry['tool_name']}"
+            schema = entry.get("input_schema")
+            if isinstance(schema, dict):
+                run.tool_schemas[key] = schema
+                run.log("schema_learned", tool=entry["tool_name"], schema=schema)
+
+    def _schema_for(self, run: Run, system_id: str, tool_name: str) -> dict[str, Any] | None:
+        """Look up a learned schema by full or tool-only key."""
+        return run.tool_schemas.get(f"{system_id}:{tool_name}") or run.tool_schemas.get(
+            f":{tool_name}"
+        )
 
     def _fallback_call(self, run: Run) -> Turn:
         """Keep the task alive with a harmless discovery call when the model stalls."""
@@ -536,6 +585,23 @@ class BankingAgent(Agent):
                         )
                         messages = self._messages_for_model(run)
                         continue
+                    if (
+                        run.next_cursor
+                        and run.turn_index == 2
+                        and not (
+                            name == DIRECTORY
+                            and arguments.get("operation") == "list_systems"
+                            and arguments.get("cursor") == run.next_cursor
+                        )
+                    ):
+                        self._reject(
+                            run,
+                            "The list of systems is paginated. Next call bank_directory "
+                            "with operation='list_systems' and cursor from the last "
+                            "response before doing anything else.",
+                        )
+                        messages = self._messages_for_model(run)
+                        continue
                     system_id = arguments.get("system_id")
                     if (
                         system_id
@@ -576,6 +642,23 @@ class BankingAgent(Agent):
                             )
                             messages = self._messages_for_model(run)
                             continue
+                        schema = self._schema_for(
+                            run, str(arguments.get("system_id", "")), tool_name
+                        )
+                        if schema:
+                            required = schema.get("required") or []
+                            op_args = arguments.get("arguments")
+                            if not isinstance(op_args, dict):
+                                op_args = {}
+                            missing = [k for k in required if k not in op_args]
+                            if missing:
+                                self._reject(
+                                    run,
+                                    f"bank_call for {tool_name!r} is missing required fields: "
+                                    + ", ".join(missing),
+                                )
+                                messages = self._messages_for_model(run)
+                                continue
 
                 run.called_keys.add(key)
                 if name == DIRECTORY:

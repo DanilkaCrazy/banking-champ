@@ -6,7 +6,7 @@ from typing import Any
 
 from a2a_agent import Incoming, TaskState
 from a2a_agent.convention import RunSetup
-from banking_agent import BankingAgent
+from banking_agent import BankingAgent, looks_like_error
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -234,6 +234,65 @@ def test_failed_bank_call_is_not_recorded_as_success(tmp_path: Any) -> None:
     assert run.last_result_status.startswith("ERROR:")
 
 
+def test_bank_call_arguments_are_validated_against_the_opened_schema(tmp_path: Any) -> None:
+    schema = json.dumps(
+        {
+            "system_id": "core_banking",
+            "tool_name": "waive_penalty",
+            "input_schema": {
+                "type": "object",
+                "properties": {"loan_id": {"type": "string"}, "penalty_id": {"type": "string"}},
+                "required": ["loan_id", "penalty_id"],
+                "additionalProperties": False,
+            },
+        }
+    )
+    model = ScriptedModel(
+        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
+        response(
+            calls=[
+                call(
+                    "bank_directory",
+                    {
+                        "operation": "open_tool",
+                        "system_id": "core_banking",
+                        "tool_name": "waive_penalty",
+                    },
+                )
+            ]
+        ),
+        response(
+            calls=[
+                call(
+                    "bank_call",
+                    {"system_id": "core_banking", "tool_name": "waive_penalty", "arguments": {}},
+                )
+            ]
+        ),
+        response(
+            calls=[
+                call(
+                    "bank_call",
+                    {
+                        "system_id": "core_banking",
+                        "tool_name": "waive_penalty",
+                        "arguments": {"loan_id": "L-1", "penalty_id": "P-2"},
+                    },
+                )
+            ]
+        ),
+    )
+    agent = agent_with(model, tmp_path, retries=2)
+    current = task()
+
+    agent.turn(current, setup())
+    agent.turn(current, results("systems", "call_1"))
+    third = agent.turn(current, results(schema, "call_2"))
+
+    assert third.calls[0]["arguments"]["arguments"] == {"loan_id": "L-1", "penalty_id": "P-2"}
+    assert len(model.prompts) == 4
+
+
 def test_text_with_closed_channel_becomes_a_discovery_call(tmp_path: Any) -> None:
     model = ScriptedModel(response(content="Готово"), response(content="Готово"))
     agent = agent_with(model, tmp_path)
@@ -260,6 +319,31 @@ def test_identical_calls_are_not_repeated(tmp_path: Any) -> None:
 
     assert second.calls[0]["arguments"]["operation"] == "search_tools"
     assert len(model.prompts) == 3
+
+
+def test_capitalized_error_is_detected() -> None:
+    assert looks_like_error("Ошибка")
+    assert looks_like_error("ERROR: not found")
+    assert not looks_like_error("OK: hold released")
+
+
+def test_pagination_is_followed_before_other_operations(tmp_path: Any) -> None:
+    cursor = "cursor-abc"
+    model = ScriptedModel(
+        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
+        response(calls=[call("bank_directory", {"operation": "search_tools", "query": "penalty"})]),
+        response(calls=[call("bank_directory", {"operation": "list_systems", "cursor": cursor})]),
+    )
+    agent = agent_with(model, tmp_path, retries=1)
+    current = task()
+
+    agent.turn(current, setup())
+    page = json.dumps(
+        {"items": [{"system_id": "core_banking", "name": "АБС"}], "next_cursor": cursor}
+    )
+    second = agent.turn(current, results(page, "call_1"))
+
+    assert second.calls[0]["arguments"] == {"operation": "list_systems", "cursor": cursor}
 
 
 def test_trim_never_leaves_an_orphan_tool_message() -> None:
