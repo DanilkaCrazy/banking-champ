@@ -10,11 +10,14 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-# The framework has no dependencies. If your agent needs some, add them to pyproject.toml and
-# install them here before copying the code.
+# The framework has no dependencies; the model client does. Keep this in sync with
+# pyproject.toml so the Docker image can run the same agent as `uv run`.
+COPY pyproject.toml .
+RUN pip install --no-cache-dir "openai>=1.40"
 COPY a2a_agent/ a2a_agent/
 COPY my_agent.py .
+COPY banking_agent.py .
 
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8090
-CMD ["python", "-m", "a2a_agent", "--port", "8090"]
+CMD ["python", "-m", "a2a_agent", "--agent", "banking_agent:BankingAgent", "--port", "8090"]

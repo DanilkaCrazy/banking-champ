@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "A2A agent for Banking Championship"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "openai>=1.40",
+]
 
 [dependency-groups]
 dev = [

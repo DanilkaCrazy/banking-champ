@@ -107,3 +107,74 @@ evalctl experiment place --competition COMPETITION_ID --agent AGENT_VERSION_ID -
 Для `--agent` нужен `agent_version_id` из ответа `register`. В **«Моих попытках»** доступны прогресс, оценки и команды для скачивания логов. Место появится в **«Таблице лидеров»**.
 
 После изменения кода отправьте новый коммит, повторите `evalctl agent register` и перезапустите агента. Для того же `--id` ключ остаётся прежним.
+
+## Мой агент (`banking_agent.py`)
+
+`my_agent.py` оставлен примером для тестов. Рабочая логика лежит в `banking_agent.py`: она получает инструкции банка, правила и схемы инструментов из `run_setup`, запрашивает у OpenAI-совместимой модели следующий ход и превращает ответ ровно в один вызов инструмента или один ответ клиенту. Состояние хранится раздельно по `task.id`, решения пишутся в `.bank_agent_logs/<task_id>.jsonl` (папка исключена из Git).
+
+### Локальный бэкенд: Ollama + Qwen3 8B (по умолчанию)
+
+```bash
+ollama pull qwen3:8b
+# убедитесь, что Ollama запущен: ollama list
+```
+
+Переменные окружения (PowerShell):
+
+```powershell
+$env:OPENAI_BASE_URL = "http://localhost:11434/v1"
+$env:OPENAI_API_KEY  = "ollama"
+$env:AGENT_MODEL     = "qwen3:8b"
+```
+
+Для Qwen3 на Ollama агент автоматически передаёт `think: false`, чтобы уложиться в лимит времени.
+
+### Запуск
+
+Из корня репозитория, в первом терминале:
+
+```bash
+uv run pytest                       # проверка
+uv run python -m a2a_agent --agent banking_agent:BankingAgent --host 127.0.0.1 --port 8000
+```
+
+Во втором терминале — `evalctl agent connect --token-stdin --local http://127.0.0.1:8000/a2a`, затем подача попытки по инструкции выше.
+
+### Переключение на облачную модель
+
+Достаточно заменить три переменные, код менять не нужно:
+
+```powershell
+$env:OPENAI_BASE_URL = "https://openrouter.ai/api/v1"
+$env:OPENAI_API_KEY  = "sk-..."
+$env:AGENT_MODEL     = "openai/gpt-4.1-mini"   # модель с function calling
+```
+
+Полный список настроек — в docstring `banking_agent.py`: таймаут, число повторов, обрезка результатов инструментов, размер истории и каталог логов. Если модель окажется слишком слабой, попробуйте `ollama pull qwen3.8:27b` и `$env:AGENT_MODEL = "qwen3.8:27b"`.
+
+### Управление решениями и эксперименты
+
+Агент ведёт явное состояние задачи: действия, уже подтверждённые банком, вызов, результат которого ещё не получен, выполненные read-only проверки, ошибки инструментов и предупреждения об инъекциях. Это состояние подставляется в системный промпт на каждом ходу. Детерминированные проверки могут отклонить решение модели и попросить другое **в рамках того же хода** — дополнительный ход платформы не расходуется.
+
+Переменные для экспериментов (меняются локально, без нового коммита):
+
+```powershell
+$env:BANK_AGENT_GUARDS = "0"             # выключить все проверки (контрольный замер)
+$env:BANK_AGENT_REQUIRE_LOOKUP = "0"     # разрешить операцию без read-only проверки
+$env:BANK_AGENT_DEDUP = "0"              # разрешить повтор подтверждённого действия
+$env:BANK_AGENT_EXTRA_INSTRUCTIONS = "..."  # добавить текст в системный промпт
+```
+
+Зарегистрированная версия привязана к коммиту: смена кода требует нового `evalctl agent register`, а смена промпта через env — нет.
+
+После каждой попытки сохраняйте Score, список решённых/нерешённых задач, действия агента, ошибки выбора инструментов, нарушения правил, число ходов и время:
+
+```bash
+evalctl competition tasks caf8dee2-94a1-4a37-b2c5-2b8d1789399b
+evalctl experiment aggregate EXPERIMENT_ID
+evalctl run bundle RUN_ID --out bundle.json
+evalctl run object RUN_ID journal --out RUN_ID.journal.jsonl.gz
+evalctl run object RUN_ID calls --out RUN_ID.calls.jsonl.gz
+```
+
+Логи самого агента (для разбора конкретного хода) лежат в `.bank_agent_logs/<task_id>.jsonl`.

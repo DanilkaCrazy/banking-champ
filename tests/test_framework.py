@@ -1,6 +1,7 @@
 """The framework without a server: parsing, turns, the command line, the dependency boundary."""
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -148,7 +149,11 @@ def test_the_agent_option_runs_a_foreign_implementation(tmp_path: Path) -> None:
     (tmp_path / "foreign_agent.py").write_text(FOREIGN, encoding="utf-8")
     command = [sys.executable, "-m", "a2a_agent", "--port", "0", "--host", "127.0.0.1"]
     command += ["--agent", "foreign_agent:Foreign"]
-    environment = {"PYTHONPATH": f"{ROOT}:{tmp_path}", "PYTHONUNBUFFERED": "1"}
+    environment = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join((str(ROOT), str(tmp_path))),
+        "PYTHONUNBUFFERED": "1",
+    }
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, text=True, env=environment, cwd=tmp_path
     ) as process:
@@ -182,4 +187,9 @@ def test_the_framework_needs_only_the_standard_library() -> None:
     roots = imported_roots(sources) - {"a2a_agent", "my_agent"}
     assert roots <= set(sys.stdlib_module_names), roots - set(sys.stdlib_module_names)
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert "dependencies = []" in pyproject
+    # The framework itself is standard-library only; the model client is an
+    # optional dependency of the agent implementation, not of the framework.
+    assert "dependencies = [" in pyproject
+    assert 'from openai import' not in "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted((ROOT / "a2a_agent").rglob("*.py"))
+    )
