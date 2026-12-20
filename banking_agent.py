@@ -75,7 +75,8 @@ SYSTEM_PROMPT = (
     "4. Для поиска клиента используй телефон из контекста обращения. Если операция "
     "требует идентификаторы (loan_id, penalty_id, account_id и т.п.), найди их "
     "другими операциями через bank_directory, а не выдумывай. Передавай в bank_call "
-    "только поля из input_schema, включая все обязательные.\n"
+    "только поля из input_schema, включая все обязательные. Соблюдай ВСЮ схему: "
+    "enum, вложенные $defs и варианты anyOf. Не добавляй лишних полей.\n"
     "5. Вызови bank_call. Результат считается успешным только когда он получен: "
     "пока результат не пришёл, не считай операцию выполненной.\n"
     "6. Если результат содержит ошибку/отказ — исправь аргументы или найди другую "
@@ -198,6 +199,72 @@ def extract_system_ids(content: str) -> set[str]:
     if not found:
         found.update(re.findall(r'"([a-z][a-z0-9_-]{2,40})"', content))
     return found
+
+
+def schema_errors(
+    value: Any, schema: dict[str, Any], defs: dict[str, Any], path: str = "value"
+) -> list[str]:
+    """Small JSON-Schema validator for bank operation arguments."""
+    if "$ref" in schema:
+        name = str(schema["$ref"]).rsplit("/", 1)[-1]
+        return schema_errors(value, defs.get(name, {}), defs, path)
+    if "anyOf" in schema:
+        alternatives = [schema_errors(value, part, defs, path) for part in schema["anyOf"]]
+        if any(not errors for errors in alternatives):
+            return []
+        return [f"{path}: no allowed variant ({'; '.join(a[0] for a in alternatives if a)})"]
+    if "enum" in schema and value not in schema["enum"]:
+        return [f"{path}: must be one of {schema['enum']}"]
+    if "const" in schema and value != schema["const"]:
+        return [f"{path}: must equal {schema['const']!r}"]
+
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return [f"{path}: expected object"]
+        errors: list[str] = []
+        properties = schema.get("properties") or {}
+        for key in schema.get("required") or []:
+            if key not in value:
+                errors.append(f"{path}.{key}: required")
+        for key, item in value.items():
+            if key in properties:
+                errors.extend(schema_errors(item, properties[key], defs, f"{path}.{key}"))
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}.{key}: unknown field")
+        return errors
+    if kind == "array":
+        if not isinstance(value, list):
+            return [f"{path}: expected array"]
+        errors = []
+        for index, item in enumerate(value):
+            errors.extend(schema_errors(item, schema.get("items") or {}, defs, f"{path}[{index}]"))
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            errors.append(f"{path}: too few items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: too many items")
+        return errors
+    if kind == "string":
+        if not isinstance(value, str):
+            return [f"{path}: expected string"]
+        errors = []
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errors.append(f"{path}: too short")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: too long")
+        return errors
+    if kind in {"number", "integer"}:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return [f"{path}: expected {kind}"]
+        errors = []
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: below minimum")
+        return errors
+    if kind == "boolean" and not isinstance(value, bool):
+        return [f"{path}: expected boolean"]
+    if kind == "null" and value is not None:
+        return [f"{path}: expected null"]
+    return []
 
 
 def action_key(name: str, arguments: dict[str, Any]) -> str:
@@ -646,16 +713,15 @@ class BankingAgent(Agent):
                             run, str(arguments.get("system_id", "")), tool_name
                         )
                         if schema:
-                            required = schema.get("required") or []
                             op_args = arguments.get("arguments")
-                            if not isinstance(op_args, dict):
-                                op_args = {}
-                            missing = [k for k in required if k not in op_args]
-                            if missing:
+                            errors = schema_errors(
+                                op_args, schema, schema.get("$defs") or {}, "arguments"
+                            )
+                            if errors:
                                 self._reject(
                                     run,
-                                    f"bank_call for {tool_name!r} is missing required fields: "
-                                    + ", ".join(missing),
+                                    f"bank_call for {tool_name!r} does not match its input "
+                                    "schema: " + "; ".join(errors[:6]),
                                 )
                                 messages = self._messages_for_model(run)
                                 continue

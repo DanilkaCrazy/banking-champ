@@ -6,7 +6,7 @@ from typing import Any
 
 from a2a_agent import Incoming, TaskState
 from a2a_agent.convention import RunSetup
-from banking_agent import BankingAgent, looks_like_error
+from banking_agent import BankingAgent, looks_like_error, schema_errors
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -319,6 +319,42 @@ def test_identical_calls_are_not_repeated(tmp_path: Any) -> None:
 
     assert second.calls[0]["arguments"]["operation"] == "search_tools"
     assert len(model.prompts) == 3
+
+
+def test_schema_validator_handles_refs_anyof_and_nested_objects() -> None:
+    schema = {
+        "$defs": {
+            "Complaint": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"branch": {"type": "string", "minLength": 1}},
+                "required": ["branch"],
+            }
+        },
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "customer_id": {"type": "string"},
+            "category": {"enum": ["other", "branch_complaint"]},
+            "complaint": {"anyOf": [{"$ref": "#/$defs/Complaint"}, {"type": "null"}]},
+        },
+        "required": ["customer_id", "category"],
+    }
+    defs = schema["$defs"]
+    assert not schema_errors(
+        {"customer_id": "c", "category": "other", "complaint": None}, schema, defs
+    )
+    assert not schema_errors(
+        {"customer_id": "c", "category": "branch_complaint", "complaint": {"branch": "Moscow"}},
+        schema,
+        defs,
+    )
+    errors = schema_errors(
+        {"customer_id": "c", "category": "branch_complaint", "complaint": {"branch": ""}},
+        schema,
+        defs,
+    )
+    assert any("branch" in error for error in errors)
 
 
 def test_capitalized_error_is_detected() -> None:
