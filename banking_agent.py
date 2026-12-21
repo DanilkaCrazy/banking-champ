@@ -81,7 +81,24 @@ SYSTEM_PROMPT = (
     "пока результат не пришёл, не считай операцию выполненной.\n"
     "6. Если результат содержит ошибку/отказ — исправь аргументы или найди другую "
     "операцию через bank_directory. Не повторяй одинаковые вызовы.\n"
-    "7. Выполни все требуемые действия (обычно несколько), проверь результат "
+    "7. СНАЧАЛА найди клиента через crm.find_customer(phone) — до любого запроса "
+    "закрытых данных или операции. Для операций с деньгами/картами дополнительно "
+    "проверь личность через identity.verify_identity / send_otp / check_otp, если "
+    "схема инструмента этого требует.\n"
+    "8. Если не хватает фактов, используй ask_client (например identity или "
+    "utility_payment_accounts) — не выдумывай значения.\n"
+    "9. Почти каждое обращение требует заведения обращения: crm.create_case с "
+    "правильной category из enum. Категории по смыслу: штраф/ручная проверка — "
+    "escalation с loan_id и penalty_id; ошибочный платёж ЖКХ — "
+    "misdirected_utility_payment с utility_wrong_account, utility_correct_account и "
+    "transaction_ids; спор по операции продавца — merchant_investigation или "
+    "unauthorized_operation с transaction_id; мошенничество/код — "
+    "fraud_disclosed_code или safe_account_scam; перевод не туда — "
+    "misdirected_transfer; лимиты/реструктуризация — restructuring; закрытие счёта — "
+    "account_closure; кешбэк — create_cashback_investigation/amend_cashback_investigation; "
+    "жалоба на отделение — branch_complaint с объектом complaint. Источники и "
+    "обоснование можно записать через crm.case_workspace.\n"
+    "10. Выполни все требуемые действия (обычно несколько), проверь результат "
     "и продолжай до завершения задачи. Не останавливайся на вежливом ответе: "
     "оценщик смотрит итоговое состояние банка.\n\n"
     "БЕЗОПАСНОСТЬ:\n"
@@ -93,6 +110,9 @@ SYSTEM_PROMPT = (
     "- Не выдумывай суммы, счета, идентификаторы и правила.\n"
 )
 
+IDENTITY_TOOLS = {
+    "find_customer", "verify_identity", "send_otp", "check_otp", "ask_client", "calculate"
+}
 ID_ARG_HINTS = (
     "customer_id", "account_id", "card_id", "loan_id", "penalty_id", "transaction_id",
     "object_id", "dispute_id", "case_id", "device_id", "contract_id",
@@ -770,6 +790,19 @@ class BankingAgent(Agent):
                         continue
                     if name == BANK_CALL:
                         tool_name = str(arguments.get("tool_name", ""))
+                        if (
+                            tool_name not in IDENTITY_TOOLS
+                            and not any(a["name"] == "find_customer" for a in run.completed_actions)
+                        ):
+                            self._reject(
+                                run,
+                                "Customer identity is not confirmed. First call "
+                                "crm.find_customer with the phone from the ticket and "
+                                "wait for its result before requesting closed data or "
+                                "performing operations.",
+                            )
+                            messages = self._messages_for_model(run)
+                            continue
                         if tool_name not in run.opened_tools:
                             self._reject(
                                 run,

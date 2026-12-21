@@ -118,6 +118,19 @@ def task() -> TaskState:
     return TaskState(id="task_1", context_id="ctx_1", state="working")
 
 
+def mark_identified(agent: BankingAgent, current: TaskState) -> None:
+    """Simulate a completed find_customer call before sensitive operations."""
+    agent._runs[current.id].completed_actions.append(
+        {
+            "name": "find_customer",
+            "system_id": "crm",
+            "arguments": {"phone": "+7 900 000-00-00"},
+            "result": "ok",
+            "key": "bank_call:find_customer",
+        }
+    )
+
+
 def results(content: str, call_id: str = "call_1") -> Incoming:
     return Incoming(None, {call_id: content}, None, None)
 
@@ -156,6 +169,7 @@ def test_bank_call_requires_an_opened_operation(tmp_path: Any) -> None:
     current = task()
 
     agent.turn(current, setup())
+    mark_identified(agent, current)
     turn = agent.turn(current, results("systems: payments", "call_1"))
 
     assert turn.calls[0]["name"] == "bank_directory"
@@ -195,14 +209,15 @@ def test_opened_operation_then_bank_call_is_confirmed(tmp_path: Any) -> None:
     current = task()
 
     assert agent.turn(current, setup()).calls[0]["name"] == "bank_directory"
+    mark_identified(agent, current)
     second = agent.turn(current, results("systems: payments, cards", "call_1"))
     assert second.calls[0]["name"] == "bank_directory"
     third = agent.turn(current, results("schema: phone", "call_2"))
     assert third.calls[0]["name"] == "bank_call"
     agent.turn(current, results("OK: hold released", "call_3"))
 
-    assert len(agent._runs[current.id].completed_actions) == 1
-    assert agent._runs[current.id].completed_actions[0]["name"] == "release_hold"
+    confirmed = agent._runs[current.id].completed_actions
+    assert sum(1 for action in confirmed if action["name"] == "release_hold") == 1
 
 
 def test_failed_bank_call_is_not_recorded_as_success(tmp_path: Any) -> None:
@@ -287,6 +302,7 @@ def test_bank_call_arguments_are_validated_against_the_opened_schema(tmp_path: A
     current = task()
 
     agent.turn(current, setup())
+    mark_identified(agent, current)
     agent.turn(current, results("systems", "call_1"))
     third = agent.turn(current, results(schema, "call_2"))
 
@@ -398,6 +414,7 @@ def test_invented_identifiers_are_rejected(tmp_path: Any) -> None:
     current = task()
 
     agent.turn(current, setup())
+    mark_identified(agent, current)
     agent.turn(current, results("systems", "call_1"))
     third = agent.turn(current, results(schema, "call_2"))
 
