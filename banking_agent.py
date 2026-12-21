@@ -697,6 +697,28 @@ class BankingAgent(Agent):
                 "name": DIRECTORY,
                 "arguments": {
                     "operation": "open_tool",
+                    "system_id": "knowledge",
+                    "tool_name": "search_documents",
+                },
+                "reason": "open knowledge search schema",
+            }
+        )
+        queue.append(
+            {
+                "name": BANK_CALL,
+                "arguments": {
+                    "system_id": "knowledge",
+                    "tool_name": "search_documents",
+                    "arguments": {"query": summarize(run.opening, 300)},
+                },
+                "reason": "find applicable bank regulations",
+            }
+        )
+        queue.append(
+            {
+                "name": DIRECTORY,
+                "arguments": {
+                    "operation": "open_tool",
                     "system_id": "crm",
                     "tool_name": "create_case",
                 },

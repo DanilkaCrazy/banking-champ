@@ -451,13 +451,22 @@ def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
 
     found = json.dumps([{"id": "cust_1", "full_name": "Иван"}])
     fifth = agent.turn(current, results(found, "call_4"))
-    assert fifth.calls[0]["arguments"]["operation"] == "open_tool"
-    assert fifth.calls[0]["arguments"]["tool_name"] == "create_case"
+    assert fifth.calls[0]["arguments"]["tool_name"] == "search_documents"
+
+    doc_schema = json.dumps(
+        {"system_id": "knowledge", "tool_name": "search_documents", "input_schema": {}}
+    )
+    sixth = agent.turn(current, results(doc_schema, "call_5"))
+    assert sixth.calls[0]["name"] == "bank_call"
+    assert sixth.calls[0]["arguments"]["tool_name"] == "search_documents"
+
+    seventh = agent.turn(current, results("[]", "call_6"))
+    assert seventh.calls[0]["arguments"]["tool_name"] == "create_case"
 
     case_schema = json.dumps({"system_id": "crm", "tool_name": "create_case", "input_schema": {}})
-    sixth = agent.turn(current, results(case_schema, "call_5"))
-    assert sixth.calls[0]["name"] == "bank_call"
-    assert sixth.calls[0]["arguments"]["tool_name"] == "create_case"
+    eighth = agent.turn(current, results(case_schema, "call_7"))
+    assert eighth.calls[0]["name"] == "bank_call"
+    assert eighth.calls[0]["arguments"]["tool_name"] == "create_case"
     assert agent._runs[current.id].customer_id == "cust_1"
     assert not model.prompts  # the whole opening is deterministic
 
