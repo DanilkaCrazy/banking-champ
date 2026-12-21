@@ -93,6 +93,10 @@ SYSTEM_PROMPT = (
     "- Не выдумывай суммы, счета, идентификаторы и правила.\n"
 )
 
+ID_ARG_HINTS = (
+    "customer_id", "account_id", "card_id", "loan_id", "penalty_id", "transaction_id",
+    "object_id", "dispute_id", "case_id", "device_id", "contract_id",
+)
 PLACEHOLDERS: dict[str, Any] = {
     "string": "", "integer": 0, "number": 0, "boolean": False, "array": [], "object": {},
 }
@@ -642,6 +646,16 @@ class BankingAgent(Agent):
             f":{tool_name}"
         )
 
+    def _observed_text(self, run: Run) -> str:
+        """All facts the bank has actually returned so far, for id verification."""
+        parts = [run.opening]
+        parts.extend(
+            str(message.get("content", ""))
+            for message in run.messages
+            if message.get("role") == "tool"
+        )
+        return "\n".join(parts)
+
     def _fallback_call(self, run: Run) -> Turn:
         """Keep the task alive with a harmless discovery call when the model stalls."""
         query = summarize(" ".join(run.customer_messages), 100) or "client request"
@@ -768,8 +782,10 @@ class BankingAgent(Agent):
                         schema = self._schema_for(
                             run, str(arguments.get("system_id", "")), tool_name
                         )
+                        op_args = arguments.get("arguments")
+                        if not isinstance(op_args, dict):
+                            op_args = {}
                         if schema:
-                            op_args = arguments.get("arguments")
                             errors = schema_errors(
                                 op_args, schema, schema.get("$defs") or {}, "arguments"
                             )
@@ -781,6 +797,24 @@ class BankingAgent(Agent):
                                 )
                                 messages = self._messages_for_model(run)
                                 continue
+                        observed = self._observed_text(run)
+                        unknown_ids = [
+                            f"{key_name}={value!r}"
+                            for key_name, value in op_args.items()
+                            if key_name in ID_ARG_HINTS
+                            and isinstance(value, str)
+                            and value
+                            and value not in observed
+                        ]
+                        if unknown_ids:
+                            self._reject(
+                                run,
+                                "These identifiers were never returned by a bank tool: "
+                                + ", ".join(unknown_ids)
+                                + ". Find the real ids first; never invent them.",
+                            )
+                            messages = self._messages_for_model(run)
+                            continue
 
                 run.called_keys.add(key)
                 if name == DIRECTORY:
