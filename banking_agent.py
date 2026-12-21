@@ -772,6 +772,33 @@ class BankingAgent(Agent):
             return "misdirected_transfer"
         return "other"
 
+    def _case_arguments(self, run: Run) -> dict[str, Any]:
+        """Build create_case arguments from ids and amounts actually seen in the bank."""
+        arguments: dict[str, Any] = {
+            "customer_id": run.customer_id,
+            "category": self._case_category(run),
+        }
+        observed = self._observed_text(run)
+        patterns = {
+            "loan_id": r"\bln_[A-Za-z0-9_]+",
+            "penalty_id": r"\bpen_[A-Za-z0-9_]+",
+            "card_id": r"\bcard_[A-Za-z0-9_]+",
+            "account_id": r"\bacc_[A-Za-z0-9_]+",
+            "transaction_id": r"\btx[n]?_[A-Za-z0-9_]+",
+            "dispute_id": r"\bdsp_[A-Za-z0-9_]+",
+        }
+        for key, pattern in patterns.items():
+            match = re.search(pattern, observed)
+            if match:
+                arguments[key] = match.group(0)
+        amount = re.search(r"(\d[\d\s\u202f]*)\s*₽", run.opening)
+        if amount:
+            with contextlib.suppress(ValueError):
+                arguments["amount"] = float(
+                    amount.group(1).replace(" ", "").replace("\u202f", "")
+                )
+        return arguments
+
     def _maybe_queue_case(self, run: Run) -> None:
         """Force a create_case call after the catalog is known and the client identified."""
         if (
@@ -790,10 +817,7 @@ class BankingAgent(Agent):
                 "arguments": {
                     "system_id": "crm",
                     "tool_name": "create_case",
-                    "arguments": {
-                        "customer_id": run.customer_id,
-                        "category": self._case_category(run),
-                    },
+                    "arguments": self._case_arguments(run),
                 },
                 "reason": "register the customer case",
             }
