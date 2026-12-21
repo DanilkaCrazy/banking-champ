@@ -132,7 +132,7 @@ def test_first_turn_starts_with_directory_discovery(tmp_path: Any) -> None:
 
     assert turn.text is None
     assert turn.calls == [{"name": "bank_directory", "arguments": {"operation": "list_systems"}}]
-    assert "+7 900 000-00-00" in model.prompts[0][0]["content"]
+    assert not model.prompts  # the first move is deterministic: no model round-trip
 
 
 def test_bank_call_requires_an_opened_operation(tmp_path: Any) -> None:
@@ -297,7 +297,8 @@ def test_text_with_closed_channel_becomes_a_discovery_call(tmp_path: Any) -> Non
     model = ScriptedModel(response(content="Готово"), response(content="Готово"))
     agent = agent_with(model, tmp_path)
 
-    turn = agent.turn(task(), setup())
+    agent.turn(task(), setup())  # preset list_systems
+    turn = agent.turn(task(), results("systems: core_banking", "call_1"))
 
     assert turn.text is None
     assert turn.failure is None
