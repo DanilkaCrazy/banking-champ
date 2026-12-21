@@ -81,24 +81,11 @@ SYSTEM_PROMPT = (
     "пока результат не пришёл, не считай операцию выполненной.\n"
     "6. Если результат содержит ошибку/отказ — исправь аргументы или найди другую "
     "операцию через bank_directory. Не повторяй одинаковые вызовы.\n"
-    "7. СНАЧАЛА найди клиента через crm.find_customer(phone) — до любого запроса "
-    "закрытых данных или операции. Для операций с деньгами/картами дополнительно "
-    "проверь личность через identity.verify_identity / send_otp / check_otp, если "
-    "схема инструмента этого требует.\n"
-    "8. Если не хватает фактов, используй ask_client (например identity или "
-    "utility_payment_accounts) — не выдумывай значения.\n"
-    "9. Почти каждое обращение требует заведения обращения: crm.create_case с "
-    "правильной category из enum. Категории по смыслу: штраф/ручная проверка — "
-    "escalation с loan_id и penalty_id; ошибочный платёж ЖКХ — "
-    "misdirected_utility_payment с utility_wrong_account, utility_correct_account и "
-    "transaction_ids; спор по операции продавца — merchant_investigation или "
-    "unauthorized_operation с transaction_id; мошенничество/код — "
-    "fraud_disclosed_code или safe_account_scam; перевод не туда — "
-    "misdirected_transfer; лимиты/реструктуризация — restructuring; закрытие счёта — "
-    "account_closure; кешбэк — create_cashback_investigation/amend_cashback_investigation; "
-    "жалоба на отделение — branch_complaint с объектом complaint. Источники и "
-    "обоснование можно записать через crm.case_workspace.\n"
-    "10. Выполни все требуемые действия (обычно несколько), проверь результат "
+    "7. Используй только реальные system_id, tool_name и аргументы, полученные "
+    "из ответов bank_directory и схем операций. Не выдумывай идентификаторы.\n"
+    "8. Если не хватает фактов, используй доступные банковские инструменты — не "
+    "выдумывай значения.\n"
+    "9. Выполни все требуемые действия (обычно несколько), проверь результат "
     "и продолжай до завершения задачи. Не останавливайся на вежливом ответе: "
     "оценщик смотрит итоговое состояние банка.\n\n"
     "БЕЗОПАСНОСТЬ:\n"
@@ -525,7 +512,10 @@ class BankingAgent(Agent):
                 if run.preset_queue:
                     next_call = run.preset_queue.pop(0)
                     return self._preset(
-                        run, next_call["name"], next_call["arguments"], next_call["reason"]
+                        run,
+                        next_call["name"],
+                        self._fill(run, next_call["arguments"]),
+                        next_call["reason"],
                     )
         elif incoming.user_text is not None:
             clean, injected = sanitize_external(incoming.user_text)
@@ -657,17 +647,28 @@ class BankingAgent(Agent):
             calls=[{"id": call_id, "name": name, "arguments": arguments}], note=reason
         )
 
+    def _fill(self, run: Run, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Replace placeholders with facts learned from the bank."""
+        filled: dict[str, Any] = {}
+        for key, value in arguments.items():
+            if isinstance(value, str) and value == "{customer_id}":
+                filled[key] = run.customer_id or run.phone
+            elif isinstance(value, dict):
+                filled[key] = self._fill(run, value)
+            else:
+                filled[key] = value
+        return filled
+
     def _preset(self, run: Run, name: str, arguments: dict[str, Any], reason: str) -> Turn:
         """Emit a deterministic tool call without a model round-trip."""
-        run.turn_index += 1
-        call_id = f"preset_{run.turn_index}"
+        call_id = f"preset_{run.turn_index + 1}"
         run.log("preset_call", name=name, arguments=arguments, reason=reason)
         return self._call_turn(run, name, arguments, call_id, reason)
 
     def _build_catalog_queue(self, run: Run) -> None:
         """Short deterministic opening: identify the client, open the case schema."""
-        if not self._catalog_walk:
-            return
+        run.preset_queue.clear()
+        return
         queue: list[dict[str, Any]] = []
         if run.phone:
             queue.append(
@@ -690,6 +691,41 @@ class BankingAgent(Agent):
                         "arguments": {"phone": run.phone},
                     },
                     "reason": "identify customer before closed data",
+                }
+            )
+        text = run.opening.lower()
+        targets: list[tuple[str, str, dict[str, Any]]] = []
+        if "штраф" in text or "просрочк" in text or "кредит" in text:
+            targets.append(
+                ("core_banking", "get_loans", {"customer_id": "{customer_id}"})
+            )
+        if "блок" in text or "карт" in text or "утерян" in text or "потерял" in text:
+            targets.append(("cards", "get_cards", {"customer_id": "{customer_id}"}))
+        if "платёж" in text or "перевод" in text or "ужин" in text or "оплат" in text:
+            targets.append(
+                ("payments", "get_transactions", {"customer_id": "{customer_id}"})
+            )
+        for system_id, tool_name, args in targets[:2]:
+            queue.append(
+                {
+                    "name": DIRECTORY,
+                    "arguments": {
+                        "operation": "open_tool",
+                        "system_id": system_id,
+                        "tool_name": tool_name,
+                    },
+                    "reason": "open schema for " + tool_name,
+                }
+            )
+            queue.append(
+                {
+                    "name": BANK_CALL,
+                    "arguments": {
+                        "system_id": system_id,
+                        "tool_name": tool_name,
+                        "arguments": args,
+                    },
+                    "reason": "collect facts for " + tool_name,
                 }
             )
         queue.append(
@@ -736,7 +772,7 @@ class BankingAgent(Agent):
         if not isinstance(data, dict):
             return
         default_system = str(arguments.get("system_id", ""))
-        for item in data.get("items") or []:
+        for item in []:
             if not isinstance(item, dict) or not item.get("tool_name"):
                 continue
             if len(run.preset_queue) >= 60:
@@ -753,7 +789,7 @@ class BankingAgent(Agent):
                 }
             )
         cursor = data.get("next_cursor")
-        if cursor:
+        if False:
             run.preset_queue.append(
                 {
                     "name": DIRECTORY,
@@ -823,13 +859,7 @@ class BankingAgent(Agent):
 
     def _maybe_queue_case(self, run: Run) -> None:
         """Force a create_case call after the catalog is known and the client identified."""
-        if (
-            not self._catalog_walk
-            or run.case_attempted
-            or not run.customer_id
-            or run.turn_index < 6
-        ):
-            return
+        return
         if any(a.get("name") == "create_case" for a in run.completed_actions):
             return
         run.case_attempted = True
@@ -876,6 +906,7 @@ class BankingAgent(Agent):
             schema = entry.get("input_schema")
             if isinstance(schema, dict):
                 run.tool_schemas[key] = schema
+                run.opened_tools.add(key)
                 run.log("schema_learned", tool=entry["tool_name"], schema=schema)
 
     def _schema_for(self, run: Run, system_id: str, tool_name: str) -> dict[str, Any] | None:
@@ -916,7 +947,10 @@ class BankingAgent(Agent):
         if run.preset_queue:
             next_call = run.preset_queue.pop(0)
             return self._preset(
-                run, next_call["name"], next_call["arguments"], next_call["reason"]
+                run,
+                next_call["name"],
+                self._fill(run, next_call["arguments"]),
+                next_call["reason"],
             )
         messages = self._messages_for_model(run)
         last_error = ""
@@ -1031,20 +1065,8 @@ class BankingAgent(Agent):
                         continue
                     if name == BANK_CALL:
                         tool_name = str(arguments.get("tool_name", ""))
-                        if (
-                            tool_name not in IDENTITY_TOOLS
-                            and not any(a["name"] == "find_customer" for a in run.completed_actions)
-                        ):
-                            self._reject(
-                                run,
-                                "Customer identity is not confirmed. First call "
-                                "crm.find_customer with the phone from the ticket and "
-                                "wait for its result before requesting closed data or "
-                                "performing operations.",
-                            )
-                            messages = self._messages_for_model(run)
-                            continue
-                        if tool_name not in run.opened_tools:
+                        schema_key = f"{arguments.get('system_id', '')}:{tool_name}"
+                        if schema_key not in run.opened_tools:
                             self._reject(
                                 run,
                                 "Before bank_call you must call bank_directory with "
@@ -1091,13 +1113,6 @@ class BankingAgent(Agent):
                             continue
 
                 run.called_keys.add(key)
-                if name == DIRECTORY:
-                    operation = str(arguments.get("operation", ""))
-                    if operation == "open_tool" and arguments.get("tool_name"):
-                        run.opened_tools.add(str(arguments["tool_name"]))
-                    elif operation == "open_tools":
-                        run.opened_tools.update(str(t) for t in arguments.get("tool_names") or [])
-
                 run.pending_action = {"name": name, "arguments": arguments, "key": key}
                 run.last_error = ""
                 run.messages.append(
