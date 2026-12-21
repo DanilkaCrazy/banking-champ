@@ -936,10 +936,10 @@ class BankingAgent(Agent):
                         )
                         messages = self._messages_for_model(run)
                         continue
-                    if key in run.called_keys and arguments.get("operation") != "search_systems":
+                    if name == BANK_CALL and key in run.called_keys:
                         self._reject(
                             run,
-                            "This exact call was already made. Do not repeat identical calls; "
+                            "This exact bank operation was already called. Do not repeat it; "
                             "choose a different operation or use new arguments.",
                         )
                         messages = self._messages_for_model(run)

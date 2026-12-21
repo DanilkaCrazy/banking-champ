@@ -153,7 +153,6 @@ def test_first_turn_starts_with_directory_discovery(tmp_path: Any) -> None:
 
 def test_bank_call_requires_an_opened_operation(tmp_path: Any) -> None:
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(
             calls=[
                 call(
@@ -177,13 +176,12 @@ def test_bank_call_requires_an_opened_operation(tmp_path: Any) -> None:
 
     assert turn.calls[0]["name"] == "bank_directory"
     assert turn.calls[0]["arguments"]["operation"] == "open_tool"
-    assert len(model.prompts) == 3
-    assert "open_tool" in model.prompts[2][-1]["content"]
+    assert len(model.prompts) == 2
+    assert "open_tool" in model.prompts[1][-1]["content"]
 
 
 def test_opened_operation_then_bank_call_is_confirmed(tmp_path: Any) -> None:
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(
             calls=[
                 call(
@@ -225,7 +223,6 @@ def test_opened_operation_then_bank_call_is_confirmed(tmp_path: Any) -> None:
 
 def test_failed_bank_call_is_not_recorded_as_success(tmp_path: Any) -> None:
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(
             calls=[call("bank_directory", {"operation": "open_tool", "tool_name": "release_hold"})]
         ),
@@ -267,7 +264,6 @@ def test_bank_call_arguments_are_validated_against_the_opened_schema(tmp_path: A
         }
     )
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(
             calls=[
                 call(
@@ -310,7 +306,7 @@ def test_bank_call_arguments_are_validated_against_the_opened_schema(tmp_path: A
     third = agent.turn(current, results(schema, "call_2"))
 
     assert third.calls[0]["arguments"]["arguments"] == {"loan_id": "L-1", "penalty_id": "P-2"}
-    assert len(model.prompts) == 4
+    assert len(model.prompts) == 3
 
 
 def test_text_with_closed_channel_becomes_a_discovery_call(tmp_path: Any) -> None:
@@ -328,8 +324,6 @@ def test_text_with_closed_channel_becomes_a_discovery_call(tmp_path: Any) -> Non
 
 def test_identical_calls_are_not_repeated(tmp_path: Any) -> None:
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(calls=[call("bank_directory", {"operation": "search_tools", "query": "hold"})]),
     )
     agent = agent_with(model, tmp_path, retries=2)
@@ -339,7 +333,7 @@ def test_identical_calls_are_not_repeated(tmp_path: Any) -> None:
     second = agent.turn(current, results("systems", "call_1"))
 
     assert second.calls[0]["arguments"]["operation"] == "search_tools"
-    assert len(model.prompts) == 3
+    assert len(model.prompts) == 1
 
 
 def test_schema_validator_handles_refs_anyof_and_nested_objects() -> None:
@@ -390,7 +384,6 @@ def test_invented_identifiers_are_rejected(tmp_path: Any) -> None:
         }
     )
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(
             calls=[
                 call(
@@ -470,7 +463,6 @@ def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
 def test_pagination_is_followed_before_other_operations(tmp_path: Any) -> None:
     cursor = "cursor-abc"
     model = ScriptedModel(
-        response(calls=[call("bank_directory", {"operation": "list_systems"})]),
         response(calls=[call("bank_directory", {"operation": "search_tools", "query": "penalty"})]),
         response(calls=[call("bank_directory", {"operation": "list_systems", "cursor": cursor})]),
     )
