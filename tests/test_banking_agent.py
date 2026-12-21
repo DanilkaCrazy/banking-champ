@@ -91,6 +91,7 @@ def agent_with(model: ScriptedModel, tmp_path: Any, *, retries: int = 1) -> Bank
     agent._retries = retries
     agent._model = "test-model"
     agent._extra_body = {}
+    agent._catalog_walk = False
     return agent
 
 
@@ -426,6 +427,42 @@ def test_capitalized_error_is_detected() -> None:
     assert looks_like_error("Ошибка")
     assert looks_like_error("ERROR: not found")
     assert not looks_like_error("OK: hold released")
+
+
+def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
+    model = ScriptedModel()
+    agent = agent_with(model, tmp_path)
+    agent._catalog_walk = True
+    current = task()
+
+    first = agent.turn(current, setup())
+    assert first.calls[0]["arguments"] == {"operation": "list_systems"}
+
+    page1 = json.dumps({"items": [{"system_id": "crm", "name": "CRM"}], "next_cursor": "cur-1"})
+    second = agent.turn(current, results(page1, "call_1"))
+    assert second.calls[0]["arguments"] == {"operation": "list_systems", "cursor": "cur-1"}
+
+    page2 = json.dumps({"items": [{"system_id": "crm", "name": "CRM"}], "next_cursor": None})
+    third = agent.turn(current, results(page2, "call_2"))
+    assert third.calls[0]["name"] == "bank_call"
+    assert third.calls[0]["arguments"]["tool_name"] == "find_customer"
+
+    found = json.dumps([{"id": "cust_1", "full_name": "Иван"}])
+    fourth = agent.turn(current, results(found, "call_3"))
+    assert fourth.calls[0]["arguments"]["operation"] == "list_tools"
+
+    tools = json.dumps(
+        {
+            "items": [
+                {"system_id": "crm", "tool_name": "create_case", "description": "case"}
+            ],
+            "next_cursor": None,
+        }
+    )
+    fifth = agent.turn(current, results(tools, "call_4"))
+    assert fifth.calls[0]["arguments"]["operation"] == "open_tool"
+    assert agent._runs[current.id].customer_id == "cust_1"
+    assert not model.prompts  # the whole catalog walk is deterministic
 
 
 def test_pagination_is_followed_before_other_operations(tmp_path: Any) -> None:

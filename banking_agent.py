@@ -334,6 +334,9 @@ class Run:
     next_cursor: str = ""
     completed_actions: list[dict[str, Any]] = field(default_factory=list)
     pending_action: dict[str, Any] | None = None
+    preset_queue: list[dict[str, Any]] = field(default_factory=list)
+    customer_id: str = ""
+    case_attempted: bool = False
     called_keys: set[str] = field(default_factory=set)
     customer_messages: list[str] = field(default_factory=list)
     last_result_status: str = "none"
@@ -373,6 +376,7 @@ class BankingAgent(Agent):
         self._max_messages = _env_int("BANK_AGENT_MAX_MESSAGES", 80)
         self._log_dir = Path(_env("BANK_AGENT_LOG_DIR", ".bank_agent_logs"))
         self._guards = _env_bool("BANK_AGENT_GUARDS", True)
+        self._catalog_walk = _env_bool("BANK_AGENT_CATALOG_WALK", True)
         self._extra_instructions = _env("BANK_AGENT_EXTRA_INSTRUCTIONS", "")
         self._client = OpenAI(
             base_url=base_url, api_key=api_key, timeout=self._timeout, max_retries=0
@@ -441,12 +445,6 @@ class BankingAgent(Agent):
                 if injected:
                     run.security_warning = True
                 pending = run.pending_action
-                first_page = bool(
-                    pending
-                    and pending["name"] == DIRECTORY
-                    and pending["arguments"].get("operation") == "list_systems"
-                    and not failed
-                )
                 if pending is not None:
                     if (
                         pending["name"] == DIRECTORY
@@ -486,6 +484,27 @@ class BankingAgent(Agent):
                         run.last_error = run.last_result_status
                         run.log("action_failed", name=pending["name"], result=summarize(clean))
                     run.pending_action = None
+                was_systems = bool(
+                    pending
+                    and pending["name"] == DIRECTORY
+                    and pending["arguments"].get("operation") == "list_systems"
+                    and not failed
+                )
+                was_list_tools = bool(
+                    pending
+                    and pending["name"] == DIRECTORY
+                    and pending["arguments"].get("operation") == "list_tools"
+                    and not failed
+                )
+                if was_list_tools:
+                    self._enqueue_tool_schemas(run, clean, pending["arguments"])
+                if (
+                    pending
+                    and pending["name"] == BANK_CALL
+                    and pending["arguments"].get("tool_name") == "find_customer"
+                    and not failed
+                ):
+                    self._remember_customer(run, clean, "find_customer")
                 run.log(
                     "tool_result",
                     call_id=call_id,
@@ -493,12 +512,20 @@ class BankingAgent(Agent):
                     failed=failed,
                     content=clean,
                 )
-                if first_page and run.next_cursor and run.turn_index == 1:
+                if was_systems and run.next_cursor and run.turn_index == 1:
                     return self._preset(
                         run,
                         DIRECTORY,
                         {"operation": "list_systems", "cursor": run.next_cursor},
                         "follow systems pagination",
+                    )
+                if was_systems and not run.next_cursor:
+                    self._build_catalog_queue(run)
+                self._maybe_queue_case(run)
+                if run.preset_queue:
+                    next_call = run.preset_queue.pop(0)
+                    return self._preset(
+                        run, next_call["name"], next_call["arguments"], next_call["reason"]
                     )
         elif incoming.user_text is not None:
             clean, injected = sanitize_external(incoming.user_text)
@@ -626,6 +653,127 @@ class BankingAgent(Agent):
         )
         run.log("preset_call", name=name, arguments=arguments, reason=reason)
         return Turn(calls=[{"name": name, "arguments": arguments}], note=reason)
+
+    def _build_catalog_queue(self, run: Run) -> None:
+        """Queue identity lookup and a full tool catalog walk (no model calls)."""
+        if not self._catalog_walk:
+            return
+        queue: list[dict[str, Any]] = []
+        if run.phone and any(sid == "crm" for sid in run.system_ids):
+            queue.append(
+                {
+                    "name": BANK_CALL,
+                    "arguments": {
+                        "system_id": "crm",
+                        "tool_name": "find_customer",
+                        "arguments": {"phone": run.phone},
+                    },
+                    "reason": "identify customer before closed data",
+                }
+            )
+        for system_id in sorted(run.system_ids):
+            queue.append(
+                {
+                    "name": DIRECTORY,
+                    "arguments": {"operation": "list_tools", "system_id": system_id},
+                    "reason": "list tools of " + system_id,
+                }
+            )
+        run.preset_queue = queue[:60]
+
+    def _enqueue_tool_schemas(self, run: Run, content: str, arguments: dict[str, Any]) -> None:
+        """Add open_tool calls and further pages discovered in a list_tools result."""
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        default_system = str(arguments.get("system_id", ""))
+        for item in data.get("items") or []:
+            if not isinstance(item, dict) or not item.get("tool_name"):
+                continue
+            if len(run.preset_queue) >= 60:
+                return
+            run.preset_queue.append(
+                {
+                    "name": DIRECTORY,
+                    "arguments": {
+                        "operation": "open_tool",
+                        "system_id": str(item.get("system_id") or default_system),
+                        "tool_name": str(item["tool_name"]),
+                    },
+                    "reason": "open schema for " + str(item["tool_name"]),
+                }
+            )
+        cursor = data.get("next_cursor")
+        if cursor:
+            run.preset_queue.append(
+                {
+                    "name": DIRECTORY,
+                    "arguments": {
+                        "operation": "list_tools",
+                        "system_id": default_system,
+                        "cursor": cursor,
+                    },
+                    "reason": "next page of tools",
+                }
+            )
+
+    def _remember_customer(self, run: Run, content: str, tool_name: str) -> None:
+        """Extract customer_id from a find_customer result."""
+        if tool_name != "find_customer" or run.customer_id:
+            return
+        match = re.search(r'"id"\s*:\s*"([^"]+)"', content)
+        if match:
+            run.customer_id = match.group(1)
+            run.log("customer_identified", customer_id=run.customer_id)
+
+    def _case_category(self, run: Run) -> str:
+        """Best-effort category from the customer's wording."""
+        text = run.opening.lower()
+        if "штраф" in text or "просрочк" in text:
+            return "escalation"
+        if "лицев" in text or "жкх" in text or "электричеств" in text or "водоснабж" in text:
+            return "misdirected_utility_payment"
+        if "закры" in text and ("счёт" in text or "счет" in text):
+            return "account_closure"
+        if "кэшбэк" in text or "кешбэк" in text:
+            return "other"
+        if "устройств" in text or "вход" in text:
+            return "suspicious_device"
+        if "мошен" in text or "код" in text:
+            return "fraud_disclosed_code"
+        if "перевод" in text and ("не туда" in text or "ошибоч" in text):
+            return "misdirected_transfer"
+        return "other"
+
+    def _maybe_queue_case(self, run: Run) -> None:
+        """Force a create_case call after the catalog is known and the client identified."""
+        if (
+            not self._catalog_walk
+            or run.case_attempted
+            or not run.customer_id
+            or run.turn_index < 6
+        ):
+            return
+        if any(a.get("name") == "create_case" for a in run.completed_actions):
+            return
+        run.case_attempted = True
+        run.preset_queue.append(
+            {
+                "name": BANK_CALL,
+                "arguments": {
+                    "system_id": "crm",
+                    "tool_name": "create_case",
+                    "arguments": {
+                        "customer_id": run.customer_id,
+                        "category": self._case_category(run),
+                    },
+                },
+                "reason": "register the customer case",
+            }
+        )
 
     def _reject(self, run: Run, reason: str) -> None:
         """Ask the model to reconsider without consuming a platform move."""
