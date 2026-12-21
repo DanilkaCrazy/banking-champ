@@ -145,7 +145,9 @@ def test_first_turn_starts_with_directory_discovery(tmp_path: Any) -> None:
     turn = agent.turn(task(), setup())
 
     assert turn.text is None
-    assert turn.calls == [{"name": "bank_directory", "arguments": {"operation": "list_systems"}}]
+    assert turn.calls[0]["name"] == "bank_directory"
+    assert turn.calls[0]["arguments"] == {"operation": "list_systems"}
+    assert turn.calls[0]["id"]
     assert not model.prompts  # the first move is deterministic: no model round-trip
 
 
