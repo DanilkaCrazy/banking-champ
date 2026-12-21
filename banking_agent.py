@@ -836,7 +836,9 @@ class BankingAgent(Agent):
 
     def _fallback_call(self, run: Run) -> Turn:
         """Keep the task alive with a harmless discovery call when the model stalls."""
-        query = summarize(" ".join(run.customer_messages), 100) or "client request"
+        query = f"fallback {run.turn_index + 1}: " + (
+            summarize(" ".join(run.customer_messages), 100) or "client request"
+        )
         call_id = f"fallback_{run.turn_index + 1}"
         run.log("fallback_call", call_id=call_id, query=query)
         return self._call_turn(
@@ -936,11 +938,20 @@ class BankingAgent(Agent):
                         )
                         messages = self._messages_for_model(run)
                         continue
-                    if name == BANK_CALL and key in run.called_keys:
+                    is_unique_fallback = (
+                        name == DIRECTORY
+                        and arguments.get("operation") == "search_systems"
+                        and str(arguments.get("query", "")).startswith("fallback")
+                    )
+                    if (
+                        key in run.called_keys
+                        and "cursor" not in arguments
+                        and not is_unique_fallback
+                    ):
                         self._reject(
                             run,
-                            "This exact bank operation was already called. Do not repeat it; "
-                            "choose a different operation or use new arguments.",
+                            "This exact call was already made. Do not repeat it; choose a "
+                            "different operation or use new arguments (a cursor is allowed).",
                         )
                         messages = self._messages_for_model(run)
                         continue
