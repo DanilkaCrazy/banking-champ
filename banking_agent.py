@@ -665,11 +665,22 @@ class BankingAgent(Agent):
         return self._call_turn(run, name, arguments, call_id, reason)
 
     def _build_catalog_queue(self, run: Run) -> None:
-        """Queue identity lookup and a full tool catalog walk (no model calls)."""
+        """Short deterministic opening: identify the client, open the case schema."""
         if not self._catalog_walk:
             return
         queue: list[dict[str, Any]] = []
-        if run.phone and any(sid == "crm" for sid in run.system_ids):
+        if run.phone:
+            queue.append(
+                {
+                    "name": DIRECTORY,
+                    "arguments": {
+                        "operation": "open_tool",
+                        "system_id": "crm",
+                        "tool_name": "find_customer",
+                    },
+                    "reason": "open identity lookup schema",
+                }
+            )
             queue.append(
                 {
                     "name": BANK_CALL,
@@ -681,15 +692,18 @@ class BankingAgent(Agent):
                     "reason": "identify customer before closed data",
                 }
             )
-        for system_id in sorted(run.system_ids):
-            queue.append(
-                {
-                    "name": DIRECTORY,
-                    "arguments": {"operation": "list_tools", "system_id": system_id},
-                    "reason": "list tools of " + system_id,
-                }
-            )
-        run.preset_queue = queue[:60]
+        queue.append(
+            {
+                "name": DIRECTORY,
+                "arguments": {
+                    "operation": "open_tool",
+                    "system_id": "crm",
+                    "tool_name": "create_case",
+                },
+                "reason": "open case registration schema",
+            }
+        )
+        run.preset_queue = queue
 
     def _enqueue_tool_schemas(self, run: Run, content: str, arguments: dict[str, Any]) -> None:
         """Add open_tool calls and further pages discovered in a list_tools result."""
@@ -852,6 +866,12 @@ class BankingAgent(Agent):
     def _decide(self, run: Run) -> Turn:
         """Ask the model for the next action and enforce the turn convention."""
         run.turn_index += 1
+        self._maybe_queue_case(run)
+        if run.preset_queue:
+            next_call = run.preset_queue.pop(0)
+            return self._preset(
+                run, next_call["name"], next_call["arguments"], next_call["reason"]
+            )
         messages = self._messages_for_model(run)
         last_error = ""
 

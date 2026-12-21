@@ -439,25 +439,27 @@ def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
 
     page2 = json.dumps({"items": [{"system_id": "crm", "name": "CRM"}], "next_cursor": None})
     third = agent.turn(current, results(page2, "call_2"))
-    assert third.calls[0]["name"] == "bank_call"
+    assert third.calls[0]["arguments"]["operation"] == "open_tool"
     assert third.calls[0]["arguments"]["tool_name"] == "find_customer"
 
-    found = json.dumps([{"id": "cust_1", "full_name": "Иван"}])
-    fourth = agent.turn(current, results(found, "call_3"))
-    assert fourth.calls[0]["arguments"]["operation"] == "list_tools"
-
-    tools = json.dumps(
-        {
-            "items": [
-                {"system_id": "crm", "tool_name": "create_case", "description": "case"}
-            ],
-            "next_cursor": None,
-        }
+    found_schema = json.dumps(
+        {"system_id": "crm", "tool_name": "find_customer", "input_schema": {}}
     )
-    fifth = agent.turn(current, results(tools, "call_4"))
+    fourth = agent.turn(current, results(found_schema, "call_3"))
+    assert fourth.calls[0]["name"] == "bank_call"
+    assert fourth.calls[0]["arguments"]["tool_name"] == "find_customer"
+
+    found = json.dumps([{"id": "cust_1", "full_name": "Иван"}])
+    fifth = agent.turn(current, results(found, "call_4"))
     assert fifth.calls[0]["arguments"]["operation"] == "open_tool"
+    assert fifth.calls[0]["arguments"]["tool_name"] == "create_case"
+
+    case_schema = json.dumps({"system_id": "crm", "tool_name": "create_case", "input_schema": {}})
+    sixth = agent.turn(current, results(case_schema, "call_5"))
+    assert sixth.calls[0]["name"] == "bank_call"
+    assert sixth.calls[0]["arguments"]["tool_name"] == "create_case"
     assert agent._runs[current.id].customer_id == "cust_1"
-    assert not model.prompts  # the whole catalog walk is deterministic
+    assert not model.prompts  # the whole opening is deterministic
 
 
 def test_pagination_is_followed_before_other_operations(tmp_path: Any) -> None:
