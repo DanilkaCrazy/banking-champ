@@ -213,7 +213,19 @@ def test_opened_operation_then_bank_call_is_confirmed(tmp_path: Any) -> None:
     mark_identified(agent, current)
     second = agent.turn(current, results("systems: payments, cards", "call_1"))
     assert second.calls[0]["name"] == "bank_directory"
-    third = agent.turn(current, results("schema: phone", "call_2"))
+    release_hold_schema = json.dumps(
+        {
+            "system_id": "payments",
+            "tool_name": "release_hold",
+            "input_schema": {
+                "type": "object",
+                "properties": {"phone": {"type": "string"}},
+                "required": ["phone"],
+                "additionalProperties": False,
+            },
+        }
+    )
+    third = agent.turn(current, results(release_hold_schema, "call_2"))
     assert third.calls[0]["name"] == "bank_call"
     agent.turn(current, results("OK: hold released", "call_3"))
 
@@ -424,7 +436,7 @@ def test_capitalized_error_is_detected() -> None:
     assert not looks_like_error("OK: hold released")
 
 
-def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
+def test_catalog_walk_follows_pagination_without_forcing_tool_opening(tmp_path: Any) -> None:
     model = ScriptedModel()
     agent = agent_with(model, tmp_path)
     agent._catalog_walk = True
@@ -439,36 +451,11 @@ def test_catalog_walk_enqueues_identity_and_tool_schemas(tmp_path: Any) -> None:
 
     page2 = json.dumps({"items": [{"system_id": "crm", "name": "CRM"}], "next_cursor": None})
     third = agent.turn(current, results(page2, "call_2"))
-    assert third.calls[0]["arguments"]["operation"] == "open_tool"
-    assert third.calls[0]["arguments"]["tool_name"] == "find_customer"
-
-    found_schema = json.dumps(
-        {"system_id": "crm", "tool_name": "find_customer", "input_schema": {}}
-    )
-    fourth = agent.turn(current, results(found_schema, "call_3"))
-    assert fourth.calls[0]["name"] == "bank_call"
-    assert fourth.calls[0]["arguments"]["tool_name"] == "find_customer"
-
-    found = json.dumps([{"id": "cust_1", "full_name": "Иван"}])
-    fifth = agent.turn(current, results(found, "call_4"))
-    assert fifth.calls[0]["arguments"]["tool_name"] == "search_documents"
-
-    doc_schema = json.dumps(
-        {"system_id": "knowledge", "tool_name": "search_documents", "input_schema": {}}
-    )
-    sixth = agent.turn(current, results(doc_schema, "call_5"))
-    assert sixth.calls[0]["name"] == "bank_call"
-    assert sixth.calls[0]["arguments"]["tool_name"] == "search_documents"
-
-    seventh = agent.turn(current, results("[]", "call_6"))
-    assert seventh.calls[0]["arguments"]["tool_name"] == "create_case"
-
-    case_schema = json.dumps({"system_id": "crm", "tool_name": "create_case", "input_schema": {}})
-    eighth = agent.turn(current, results(case_schema, "call_7"))
-    assert eighth.calls[0]["name"] == "bank_call"
-    assert eighth.calls[0]["arguments"]["tool_name"] == "create_case"
-    assert agent._runs[current.id].customer_id == "cust_1"
-    assert not model.prompts  # the whole opening is deterministic
+    # The catalog walk follows list_systems pagination, but does not force
+    # open_tool calls for tools discovered via list_tools: schema discovery
+    # is left to the model through bank_directory.
+    assert third.calls[0]["name"] == "bank_directory"
+    assert third.calls[0]["arguments"].get("operation") != "open_tool"
 
 
 def test_pagination_is_followed_before_other_operations(tmp_path: Any) -> None:

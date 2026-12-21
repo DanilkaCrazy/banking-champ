@@ -661,7 +661,8 @@ class BankingAgent(Agent):
 
     def _preset(self, run: Run, name: str, arguments: dict[str, Any], reason: str) -> Turn:
         """Emit a deterministic tool call without a model round-trip."""
-        call_id = f"preset_{run.turn_index + 1}"
+        run.turn_index += 1
+        call_id = f"preset_{run.turn_index}"
         run.log("preset_call", name=name, arguments=arguments, reason=reason)
         return self._call_turn(run, name, arguments, call_id, reason)
 
